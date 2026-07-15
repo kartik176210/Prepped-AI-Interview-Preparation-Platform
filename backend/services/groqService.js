@@ -76,4 +76,17 @@ async function generateOverallFeedback({ role, experienceLevel, questionScores }
   return parseJson(await generate(prompt, 'generateOverallFeedback'));
 }
 
-module.exports = { generateQuestions, scoreAnswers, generateOverallFeedback };
+async function transcribeAudio({ buffer, mimeType, language }) {
+  const extension = mimeType?.includes('ogg') ? 'ogg' : mimeType?.includes('mp4') ? 'mp4' : 'webm';
+  const file = await Groq.toFile(buffer, `interview-answer.${extension}`, { type: mimeType || 'audio/webm' });
+  const transcription = await groq.audio.transcriptions.create({
+    file,
+    model: 'whisper-large-v3-turbo',
+    response_format: 'json',
+    language: language || undefined,
+    temperature: 0,
+  });
+  return transcription.text;
+}
+
+module.exports = { generateQuestions, scoreAnswers, generateOverallFeedback, transcribeAudio };

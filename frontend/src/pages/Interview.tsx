@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Loader2, Send, ArrowRight, CheckCircle } from 'lucide-react';
+import { Loader2, Send, ArrowRight, CheckCircle, Mic, Square } from 'lucide-react';
 import Navbar from '../components/Navbar';
 import { api, apiErrorMessage } from '../lib/api';
 
@@ -32,6 +32,16 @@ export default function Interview() {
   const [finishing, setFinishing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [isListening, setIsListening] = useState(false);
+  const [isWhisperRecording, setIsWhisperRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [speechSupported, setSpeechSupported] = useState(false);
+  const recognitionRef = useRef<SpeechRecognition | null>(null);
+  const answerBeforeListeningRef = useRef('');
+  const dictatedTranscriptRef = useRef('');
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordingStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
 
   useEffect(() => {
     api
@@ -46,11 +56,22 @@ export default function Interview() {
       .finally(() => setLoading(false));
   }, [sessionId]);
 
+  useEffect(() => {
+    const SpeechRecognition = window.SpeechRecognition ?? window.webkitSpeechRecognition;
+    setSpeechSupported(Boolean(SpeechRecognition));
+    return () => {
+      recognitionRef.current?.abort();
+      mediaRecorderRef.current?.stop();
+      recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+    };
+  }, []);
+
   const current = questions[activeIndex];
   const allAnswered = questions.length > 0 && questions.every((q) => q.score !== null);
 
   async function handleSubmitAnswer() {
     if (!current) return;
+    recognitionRef.current?.stop();
     setSubmitting(true);
     setError('');
     try {
@@ -64,6 +85,105 @@ export default function Interview() {
       setError(apiErrorMessage(err));
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  function toggleSpeechRecognition() {
+    if (isListening) {
+      recognitionRef.current?.stop();
+      return;
+    }
+    const SpeechRecognition = window.SpeechRecognition ?? window.webkitSpeechRecognition;
+    if (!SpeechRecognition) return;
+
+    setError('');
+    answerBeforeListeningRef.current = answer.trimEnd();
+    dictatedTranscriptRef.current = '';
+    const recognition = new SpeechRecognition();
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.lang = navigator.language || 'en-US';
+    recognition.onresult = (event) => {
+      let transcript = '';
+      for (let index = 0; index < event.results.length; index += 1) {
+        transcript += event.results[index][0].transcript;
+      }
+      dictatedTranscriptRef.current = transcript.trimStart();
+      const prefix = answerBeforeListeningRef.current;
+      setAnswer(prefix ? `${prefix} ${dictatedTranscriptRef.current}` : dictatedTranscriptRef.current);
+    };
+    recognition.onerror = (event) => {
+      const messages: Record<string, string> = {
+        'not-allowed': 'Microphone access was denied. Allow microphone access for this site, then try again.',
+        'service-not-allowed': 'Your browser has disabled its speech recognition service. Try Chrome with its default settings or type your answer.',
+        network: 'Browser speech recognition is unavailable on this network. Use “Record with Whisper” below instead.',
+        'audio-capture': 'No microphone was found. Connect or enable a microphone, then try again.',
+        'no-speech': 'No speech was detected. Check your microphone and start recording again.',
+        'language-not-supported': 'Your browser does not support speech recognition for this language. Try English (US) or type your answer.',
+      };
+      if (event.error !== 'aborted' && event.error !== 'no-speech') {
+        setError(messages[event.error] || `Speech recognition error: ${event.error}. Please try again or type your answer.`);
+      }
+    };
+    recognition.onend = () => {
+      setIsListening(false);
+      recognitionRef.current = null;
+    };
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+      setIsListening(true);
+    } catch {
+      setError('Voice recording is already starting or active. Wait a moment and try again.');
+    }
+  }
+
+  async function toggleWhisperRecording() {
+    if (isWhisperRecording) {
+      mediaRecorderRef.current?.stop();
+      return;
+    }
+
+    try {
+      setError('');
+      answerBeforeListeningRef.current = answer.trimEnd();
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      recordingStreamRef.current = stream;
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
+
+      recorder.ondataavailable = (event) => {
+        if (event.data.size) audioChunksRef.current.push(event.data);
+      };
+      recorder.onstop = async () => {
+        setIsWhisperRecording(false);
+        recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+        recordingStreamRef.current = null;
+        mediaRecorderRef.current = null;
+        const audio = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        if (!audio.size) return;
+
+        setTranscribing(true);
+        try {
+          const formData = new FormData();
+          formData.append('audio', audio, 'interview-answer.webm');
+          formData.append('language', navigator.language.split('-')[0]);
+          const { data } = await api.post('/api/voice/transcribe', formData);
+          const transcript = String(data.text || '').trim();
+          if (!transcript) throw new Error('No speech was detected.');
+          const prefix = answerBeforeListeningRef.current;
+          setAnswer(prefix ? `${prefix} ${transcript}` : transcript);
+        } catch (err) {
+          setError(err instanceof Error && err.message === 'No speech was detected.' ? err.message : apiErrorMessage(err));
+        } finally {
+          setTranscribing(false);
+        }
+      };
+      recorder.start();
+      setIsWhisperRecording(true);
+    } catch {
+      setError('Microphone access was denied or unavailable. Allow microphone access and try again.');
     }
   }
 
@@ -143,14 +263,49 @@ export default function Interview() {
                     placeholder="Type your answer as you would say it out loud…"
                     className="input-glass mb-4 resize-none"
                   />
-                  <button
-                    onClick={handleSubmitAnswer}
-                    disabled={submitting || !answer.trim()}
-                    className="btn-primary inline-flex items-center gap-2 disabled:opacity-50"
-                  >
-                    {submitting ? <Loader2 size={18} className="animate-spin" /> : <Send size={16} />}
-                    {submitting ? 'Scoring your answer…' : 'Submit answer'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {speechSupported && (
+                      <button
+                        type="button"
+                        onClick={toggleSpeechRecognition}
+                        disabled={submitting}
+                        aria-pressed={isListening}
+                        className={`inline-flex items-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition disabled:opacity-50 ${
+                          isListening ? 'border-red-400/50 bg-red-500/15 text-red-100' : 'border-white/15 bg-white/5 text-white/80 hover:bg-white/10'
+                        }`}
+                      >
+                        {isListening ? <Square size={15} fill="currentColor" /> : <Mic size={16} />}
+                        {isListening ? 'Stop recording' : 'Answer with voice'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={toggleWhisperRecording}
+                      disabled={submitting || transcribing}
+                      aria-pressed={isWhisperRecording}
+                      className={`inline-flex items-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition disabled:opacity-50 ${
+                        isWhisperRecording
+                          ? 'border-red-400/50 bg-red-500/15 text-red-100'
+                          : 'border-white/15 bg-white/5 text-white/80 hover:bg-white/10'
+                      }`}
+                    >
+                      {transcribing ? <Loader2 size={16} className="animate-spin" /> : isWhisperRecording ? <Square size={15} fill="currentColor" /> : <Mic size={16} />}
+                      {transcribing ? 'Transcribing…' : isWhisperRecording ? 'Stop recording' : 'Record with Whisper'}
+                    </button>
+                    <button
+                      onClick={handleSubmitAnswer}
+                      disabled={submitting || !answer.trim()}
+                      className="btn-primary inline-flex items-center gap-2 disabled:opacity-50"
+                    >
+                      {submitting ? <Loader2 size={18} className="animate-spin" /> : <Send size={16} />}
+                      {submitting ? 'Scoring your answer…' : 'Submit answer'}
+                    </button>
+                  </div>
+                  <p className="mt-3 text-xs text-white/35">
+                    {speechSupported
+                      ? 'Use browser dictation or Record with Whisper, then edit your transcript before submitting.'
+                      : 'Record with Whisper to transcribe your answer, then edit it before submitting.'}
+                  </p>
                 </>
               ) : (
                 <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
